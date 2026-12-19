@@ -15,7 +15,6 @@ config = laravel_config(
     composer_build_script = "post-update-cmd",
     node_version = "24",
     node_package_manager = "npm",
-    node_build_command = "npm run build",
 )
 
 build = laravel_build(config)
@@ -24,7 +23,9 @@ laravel_serve(
     config,
     build,
     name = "hkd-erp",
-    services = [
-        service("db", "postgres"),
-    ],
+    services = [service("db", "postgres")],
+    commands = {
+        "start": "php -S 0.0.0.0:$PORT -t public",
+        "after_deploy": "php artisan migrate --force",
+    },
 )
