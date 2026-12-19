@@ -13,15 +13,44 @@
                 size: 148mm 210mm;
                 margin: 0;
             }
+
+            html,
+            body {
+                -webkit-print-color-adjust: exact;
+                print-color-adjust: exact;
+            }
+
+            /* In print the fixed A5 box must be released, otherwise the content
+               of page 2+ gets clipped by the browser pagination. */
+            .page {
+                width: 148mm;
+                height: auto;
+                overflow: visible;
+                box-sizing: border-box;
+                margin: 0;
+                padding: 0;
+            }
+
+            .page-break {
+                display: block;
+                page-break-after: always;
+                break-after: page;
+                height: 0;
+            }
+
+            .no-print {
+                display: none !important;
+            }
         }
 
         /* Screen-only A5 box so html2canvas captures each .page at exactly
-           A5 proportions. Doesn't affect print output. */
+           A5 proportions. Doesn't affect print output.
+           NOTE: min-height (not height) + no overflow:hidden, so an over-long
+           page grows instead of being silently cropped. */
         @media screen {
             .page {
                 width: 148mm;
-                height: 210mm;
-                overflow: hidden;
+                min-height: 210mm;
                 box-sizing: border-box;
                 margin: 0 auto 20px auto;
                 background: #ffffff;
@@ -38,36 +67,47 @@
 
     @php
         $allItems = $invoice->items;
-        $groups = [];
-        foreach ($allItems as $item) {
-            $ch = $item->challan_no ?? '';
-            if (empty($groups) || end($groups)['challan_no'] !== $ch) {
-                $groups[] = ['challan_no' => $ch, 'items' => [$item]];
-            } else {
-                $groups[count($groups) - 1]['items'][] = $item;
-            }
-        }
 
+        /*
+         |--------------------------------------------------------------------------
+         | 1) Flatten, keeping the original order. "SL" is a running number for the
+         |    whole invoice (never restarts per page / per group).
+         |--------------------------------------------------------------------------
+         */
         $flatRows = [];
         $serial = 0;
-        foreach ($groups as $g) {
-            $count = count($g['items']);
-            foreach ($g['items'] as $j => $item) {
-                $serial++;
-                $flatRows[] = [
-                    'serial' => $serial,
-                    'item' => $item,
-                    'group_challan' => $g['challan_no'],
-                    'is_first_of_group' => $j === 0,
-                    'group_size' => $count,
-                ];
-            }
+        foreach ($allItems as $item) {
+            $serial++;
+            $flatRows[] = [
+                'serial' => $serial,
+                'item' => $item,
+                'challan' => trim((string) ($item->challan_no ?? '')),
+            ];
         }
 
+        /*
+         |--------------------------------------------------------------------------
+         | 2) Split into pages
+         |--------------------------------------------------------------------------
+         */
         $perPage = 15;
-        $chunks = collect($flatRows)->chunk($perPage);
-        $pages = $chunks->isEmpty() ? [collect()] : $chunks->values()->all();
-        $totalPages = count($pages);
+        $pageChunks = [];
+        $buffer = [];
+        foreach ($flatRows as $row) {
+            $buffer[] = $row;
+            if (count($buffer) === $perPage) {
+                $pageChunks[] = $buffer;
+                $buffer = [];
+            }
+        }
+        if (!empty($buffer)) {
+            $pageChunks[] = $buffer;
+        }
+        if (empty($pageChunks)) {
+            $pageChunks = [[]];
+        }
+
+        $totalPages = count($pageChunks);
         $grandQty = $allItems->sum('qty');
 
         // Distinct units across all items (case-insensitive) for the Grand Total cell
@@ -84,8 +124,48 @@
         $qtyByUnit = $allItems->groupBy('unit')->map(fn($g, $u) => (int) $g->sum('qty') . ' ' . $u);
     @endphp
 
-    @foreach ($pages as $pageIdx => $pageItems)
-        @php $isLastPage = ($pageIdx === $totalPages - 1); @endphp
+    @foreach ($pageChunks as $pageIdx => $pageItems)
+        @php
+            $isLastPage = $pageIdx === $totalPages - 1;
+
+            /*
+             |------------------------------------------------------------------
+             | 3) Group ONLY inside this page.
+             |
+             | A rowspan must never describe rows that live in another <table>.
+             | Grouping globally was the bug: on page 2 the rows that continued a
+             | challan from page 1 had `is_first_of_group = false`, so no <td> was
+             | printed for the Challan No column -> the row only had 7 cells and
+             | every following cell shifted one column to the left.
+             |------------------------------------------------------------------
+             */
+            $rowCount = count($pageItems);
+            $pageGroup = [];
+            $i = 0;
+
+            while ($i < $rowCount) {
+                $challan = $pageItems[$i]['challan'];
+                $j = $i + 1;
+
+                // Rows without a challan number are never merged together.
+                if ($challan !== '') {
+                    while ($j < $rowCount && $pageItems[$j]['challan'] === $challan) {
+                        $j++;
+                    }
+                }
+
+                $span = $j - $i;
+                for ($k = $i; $k < $j; $k++) {
+                    $pageGroup[$k] = [
+                        'challan' => $challan,
+                        'span' => $span,
+                        'is_first' => $k === $i,
+                    ];
+                }
+
+                $i = $j;
+            }
+        @endphp
 
         <div class="page">
             @include('partials.print-header', ['docTitle' => 'BILL'])
@@ -134,16 +214,16 @@
                     </tr>
                 </thead>
                 <tbody>
-                    @forelse($pageItems as $row)
+                    @forelse($pageItems as $idx => $row)
+                        @php $g = $pageGroup[$idx]; @endphp
                         <tr>
                             <td class="center">{{ $row['serial'] }}</td>
                             <td>{{ $row['item']->item_description }}</td>
                             <td>{{ $row['item']->style_name ?? '' }}</td>
 
-                            @if ($row['is_first_of_group'])
-                                <td class="center" rowspan="{{ $row['group_size'] }}">
-                                    {{ $row['group_challan'] }}
-                                </td>
+                            {{-- Challan No: emitted once per group, rowspan limited to this page --}}
+                            @if ($g['is_first'])
+                                <td class="center" rowspan="{{ $g['span'] }}">{{ $g['challan'] }}</td>
                             @endif
 
                             <td class="center">{{ $row['item']->qty }}</td>
@@ -157,7 +237,7 @@
                     @empty
                     @endforelse
 
-                    @php $emptyRows = max(0, $perPage - $pageItems->count()); @endphp
+                    @php $emptyRows = max(0, $perPage - count($pageItems)); @endphp
                     @for ($r = 0; $r < $emptyRows; $r++)
                         <tr>
                             <td class="center">&nbsp;</td>
@@ -244,6 +324,12 @@
             noPrintEls.forEach(el => el.style.display = 'none');
 
             try {
+                // Make sure webfonts are ready before rasterising, otherwise the
+                // text metrics shift between pages.
+                if (document.fonts && document.fonts.ready) {
+                    await document.fonts.ready;
+                }
+
                 const pages = document.querySelectorAll('.page');
                 const {
                     jsPDF
@@ -267,9 +353,19 @@
                         scrollX: 0,
                         scrollY: 0
                     });
-                    const imgData = canvas.toDataURL('image/jpeg', 0.98);
+
                     if (i > 0) pdf.addPage([148, 210], 'portrait');
-                    pdf.addImage(imgData, 'JPEG', 0, 0, pdfW, pdfH);
+
+                    // Fit the whole rendered page inside the A5 sheet instead of
+                    // stretching/clipping it.  A5 pages come out 1:1, a page that
+                    // overflowed is scaled down (never cropped).
+                    const ratio = Math.min(pdfW / canvas.width, pdfH / canvas.height);
+                    const w = canvas.width * ratio;
+                    const h = canvas.height * ratio;
+                    const x = (pdfW - w) / 2;
+                    const y = 0;
+
+                    pdf.addImage(canvas.toDataURL('image/jpeg', 0.98), 'JPEG', x, y, w, h);
                 }
 
                 pdf.save('{{ $invoice->invoice_no }}-pad.pdf');
