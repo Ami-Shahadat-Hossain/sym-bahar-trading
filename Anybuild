@@ -24,9 +24,7 @@ laravel_serve(
     config,
     build,
     name = "hkd-erp",
-    services = [service("db", "postgres")],
-    commands = {
-        "start": "php -S 0.0.0.0:$PORT -t public",
-        "after_deploy": "php artisan migrate --force",
-    },
+    services = [
+        service("db", "postgres"),
+    ],
 )
